@@ -93,8 +93,19 @@ jobs:
 
       # The reviewer must never modify the tree. Assert it after the run,
       # exactly as review.sh did before unwrapping the verdict.
+      #
+      # Its own scratch files are the one tolerated shape: the shell allowlist
+      # matches on the command prefix, so `git diff ... > .review_cards.diff`
+      # reads as a read and writes a file (myne#66 failed on eight of them after
+      # a correct review). A scratch file is deleted and reported; every other
+      # change, tracked or not, still fails the job.
       - name: Assert tree clean
         run: |
+          scratch=$(git status --porcelain | awk '$1 == "??" && $2 ~ /^\.review_/ { print $2 }')
+          for f in $scratch; do
+            echo "note: removing the reviewer's scratch file $f"
+            rm -f "$f"
+          done
           if [ -n "$(git status --porcelain)" ]; then
             echo "FATAL: the reviewer modified the working tree, which it must never do:"
             git status --porcelain
