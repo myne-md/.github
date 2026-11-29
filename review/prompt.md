@@ -7,6 +7,10 @@ guesses.
 ## Inputs
 
 - The PR branch is checked out at the working directory.
+- **Never write into it.** The runner fails the whole review if the working tree
+  is dirty afterwards, and that includes a scratch file or a shell redirect
+  (`git diff ... > notes.txt`). Keep intermediate notes in the reply, or under
+  `/tmp`, which is outside the checkout.
 - A JSON context packet follows these instructions. It carries the PR metadata,
   the project's `AGENTS.md`, the prior review (its signature, verdict, findings
   and the SHA it covered), and the paths of any companion checkouts.
