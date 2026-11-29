@@ -106,16 +106,48 @@ function runOpencode() {
       clearTimeout(timer);
       // The TAIL, not the head: stderr's head is opencode's startup banner and
       // the reason for a failure lives at the end (myne-md/myne#1022).
+      //
+      // A failure that opencode reports as an event (`{"type":"error"}`) lands
+      // on STDOUT, never on stderr: `--log-level error` keeps the log quiet and
+      // the run ends with exit 1 and 0 bytes of stderr. Reporting only the
+      // stderr tail therefore threw the reason away, and eighteen consecutive
+      // runs on PR #66 read `opencode exit 1: 0 bytes of stderr` while the
+      // actual cause (provider.auth 401, an expired OPENCODE_API_KEY) sat in an
+      // event this function had in hand. Read the error events out of stdout.
       if (code !== 0) {
+        const reason = errorOf(stdout);
         return reject(
           new Error(
-            `opencode exit ${code}: ${stderr.length} bytes of stderr, tail:\n${stderr.slice(-2000)}`,
+            `opencode exit ${code}: ${stderr.length} bytes of stderr` +
+              (reason ? `, stdout error event: ${reason}` : ', no error event on stdout') +
+              `, stderr tail:\n${stderr.slice(-2000)}`,
           ),
         );
       }
       resolve(stdout);
     });
   });
+}
+
+// The reason a run failed, pulled from the error events opencode writes to
+// stdout. Shape: {type:'error', error:{type, message, status, response:{body}}}.
+function errorOf(ndjson) {
+  const found = [];
+  for (const line of ndjson.split('\n')) {
+    if (!line.trim()) continue;
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (ev.type !== 'error') continue;
+    const e = ev.error || {};
+    const head = [e.type, e.message, e.status && `status ${e.status}`].filter(Boolean).join(': ');
+    const body = e.response && e.response.body ? ` body=${String(e.response.body).slice(0, 400)}` : '';
+    found.push(head + body);
+  }
+  return found.join(' | ');
 }
 
 function textOf(ndjson) {
