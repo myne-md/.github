@@ -8,7 +8,10 @@ The Myne pull-request reviewer, shared by every public `myne-md` repository.
 - `scripts/classify.mjs` — runs `opencode run` headless (read-only permissions)
   and writes `verdict.json`.
 - `scripts/apply-verdict.mjs` — renders the verdict into one PR comment, posts
-  inline Critical comments and cleans up the previous ones.
+  inline Critical comments, and replaces the previous review with its anchors.
+  The review is deleted as a whole (GraphQL `deletePullRequestReview`): GitHub
+  keeps a review record after its comments are removed, which used to leave a
+  block that promised findings inline with nothing under it.
 - `caller-workflow.yml` — copy this into a repository's
   `.github/workflows/review.yml`.
 

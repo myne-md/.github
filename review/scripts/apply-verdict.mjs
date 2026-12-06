@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 // apply-verdict — deterministic half of the review pipeline.
 //
-// Renders the verdict into one PR comment, posts it as myne-bot, deletes the
-// bot's previous review comment, anchors Critical findings as inline review
-// comments, and deletes the previous inline comments.
+// Renders the verdict into one PR comment, posts it as myne-bot, anchors
+// Critical findings as inline review comments, and replaces the previous review
+// as a whole. Deleting only the previous inline comments left the review record
+// behind, so every round added a review that promised findings "below" with
+// nothing under it; deletePullRequestReview removes the record and its comments
+// together.
 //
 // The LLM never sees this code and never touches GitHub — this script owns every
 // write. The verdict is model output, so every field is rendered defensively
@@ -178,6 +181,33 @@ L.push(
 );
 const commentBody = L.join('\n');
 
+// --- render review body -----------------------------------------------------
+// The review body is the only part of a review that survives in a notification
+// email and in views that do not render inline anchors, so it repeats the
+// findings it anchors instead of pointing at them. It lists exactly the findings
+// planInlineComments() will anchor; a finding that cannot be anchored stays in
+// the summary comment only.
+function renderReviewBody(anchored, { verdict, filesUrl, summaryUrl }) {
+  const n = anchored.length;
+  const label = esc(verdict || 'UNKNOWN');
+  const R = ['<!-- myne-review -->'];
+  R.push(`**Verdict: ${label}** — ${n} critical finding${n === 1 ? '' : 's'} anchored inline.`);
+  for (const f of anchored) {
+    R.push('');
+    R.push('- `' + esc(f.file) + ':' + Number(f.line) + '` — ' + String(f.what || '').trim());
+    if (f.why) R.push('  Why: ' + f.why);
+    if (f.fix) R.push('  Fix: ' + f.fix);
+  }
+  const tail = [];
+  if (filesUrl) tail.push('Anchored inline in the [Files changed](' + filesUrl + ') diff.');
+  if (summaryUrl) tail.push('Full review: [summary comment](' + summaryUrl + ').');
+  if (tail.length) {
+    R.push('');
+    R.push(tail.join(' '));
+  }
+  return R.join('\n');
+}
+
 // --- post comment + delete old ----------------------------------------------
 async function cleanupOldComment(newId) {
   const comments = await gh(`/repos/${meta.owner}/${meta.repo}/issues/${meta.prNumber}/comments?per_page=100`);
@@ -216,6 +246,7 @@ async function planInlineComments() {
     valid.set(f.filename, set);
   }
   const comments = [];
+  const anchored = [];
   for (const f of v.findings || []) {
     if (f.severity !== 'Critical') continue;
     if (isFollowUp(f)) continue;
@@ -232,19 +263,74 @@ async function planInlineComments() {
       body.push('');
       body.push('Fix: ' + f.fix);
     }
+    anchored.push(f);
     comments.push({ path: f.file, line: Number(f.line), side: 'RIGHT', body: body.join('\n') });
   }
-  return comments;
+  return { comments, anchored };
 }
 
-async function cleanupOldInline(newReviewId) {
+// Deleting the comments of an old review is the fallback, not the goal: GitHub
+// keeps the review record, and a review whose body says "findings anchored
+// inline" but carries no comments is exactly the empty block this script must
+// not leave behind. A review is removed with one GraphQL mutation.
+const DELETE_REVIEW = `
+mutation ($id: ID!) {
+  deletePullRequestReview(input: { pullRequestReviewId: $id }) {
+    pullRequestReview { id }
+  }
+}`;
+
+async function ghGraphQL(query, variables) {
+  if (DRY_RUN) {
+    console.log(`DRY_RUN POST /graphql ${JSON.stringify(variables)}`);
+    return null;
+  }
+  const res = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: HEADERS,
+    body: JSON.stringify({ query, variables }),
+  });
+  const text = await res.text().catch(() => '');
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  if (!res.ok) {
+    throw new Error(`GitHub ${res.status} POST /graphql: ${text.slice(0, 300)}`);
+  }
+  if (json && Array.isArray(json.errors) && json.errors.length) {
+    const first = json.errors[0] || {};
+    throw new Error(`GraphQL: ${String(first.message || 'unknown error').slice(0, 300)}`);
+  }
+  return json && json.data;
+}
+
+async function deleteReviewComments(reviewId) {
   const comments = await gh(`/repos/${meta.owner}/${meta.repo}/pulls/${meta.prNumber}/comments?per_page=100`);
   for (const c of comments) {
-    if (!c || !c.user || c.user.login !== 'myne-bot') continue;
-    if (typeof c.body !== 'string' || c.body.indexOf('<!-- myne-review -->') === -1) continue;
-    if (newReviewId && c.pull_request_review_id === newReviewId) continue;
+    if (!c || c.pull_request_review_id !== reviewId) continue;
     await gh(`/repos/${meta.owner}/${meta.repo}/pulls/comments/${c.id}`, { method: 'DELETE' });
-    console.log(`cleanup: deleted old inline comment ${c.id}`);
+    console.log(`cleanup: deleted inline comment ${c.id}`);
+  }
+}
+
+async function cleanupOldReviews(keepReviewId) {
+  const reviews = await gh(`/repos/${meta.owner}/${meta.repo}/pulls/${meta.prNumber}/reviews?per_page=100`);
+  for (const r of reviews) {
+    if (!r || !r.user || r.user.login !== 'myne-bot') continue;
+    if (typeof r.body !== 'string' || r.body.indexOf('<!-- myne-review -->') === -1) continue;
+    if (keepReviewId && r.id === keepReviewId) continue;
+    try {
+      await ghGraphQL(DELETE_REVIEW, { id: r.node_id });
+      console.log(`cleanup: deleted old review ${r.id}`);
+    } catch (err) {
+      // A token that is not the review's author cannot delete it. Removing the
+      // comments at least drops stale anchors; the record stays and is reported.
+      console.log(`cleanup: could not delete review ${r.id} (${String(err.message).slice(0, 200)})`);
+      await deleteReviewComments(r.id);
+    }
   }
 }
 
@@ -256,23 +342,29 @@ const newComment = await gh(`/repos/${meta.owner}/${meta.repo}/issues/${meta.prN
   body: { body: commentBody },
 });
 const newId = DRY_RUN ? null : newComment && newComment.id;
+const summaryUrl = DRY_RUN ? null : newComment && newComment.html_url;
 await cleanupOldComment(newId);
 
-const inline = await planInlineComments();
+const { comments: inline, anchored } = await planInlineComments();
 if (inline.length) {
+  const reviewBody = renderReviewBody(anchored, {
+    verdict: v.verdict,
+    filesUrl: `https://github.com/${meta.owner}/${meta.repo}/pull/${meta.prNumber}/files`,
+    summaryUrl,
+  });
   const review = await gh(`/repos/${meta.owner}/${meta.repo}/pulls/${meta.prNumber}/reviews`, {
     method: 'POST',
     body: {
       commit_id: meta.headSha,
       event: 'COMMENT',
-      body: '<!-- myne-review -->\nCritical findings are anchored on the diff below. The full review is in the summary comment.',
+      body: reviewBody,
       comments: inline,
     },
   });
-  await cleanupOldInline(DRY_RUN ? null : review && review.id);
+  await cleanupOldReviews(DRY_RUN ? null : review && review.id);
   console.log(`apply-verdict: posted ${inline.length} inline critical comment(s)`);
 } else {
-  await cleanupOldInline(null);
+  await cleanupOldReviews(null);
   console.log('apply-verdict: no inline comments to post');
 }
 
